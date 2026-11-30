@@ -380,6 +380,7 @@
         .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
         .toast.error { background: var(--danger); }
     </style>
+    <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
 </head>
 <body>
 
@@ -1607,6 +1608,7 @@
 
         let mediaStream = null;
         let scanLoopId = null;
+        let zxingReader = null;
         let scanModeTarget = 'SEARCH';
         let scanHandled = false;
 
@@ -2097,6 +2099,7 @@
         async function startCameraScan() {
             const statusEl = document.getElementById('scannerStatus');
             const videoEl = document.getElementById('scannerVideo');
+            stopCameraScan();
 
             if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
                 statusEl.innerHTML = '目前非 HTTPS 安全連線，瀏覽器可能會封鎖鏡頭。建議以 HTTPS 開啟，或使用下方「手動輸入 / 條碼槍」。';
@@ -2110,12 +2113,28 @@
 
             try {
                 statusEl.textContent = '正在請求鏡頭權限...';
-                mediaStream = await navigator.mediaDevices.getUserMedia({
-                    video: { facingMode: { ideal: 'environment' } },
+                const constraints = {
+                    video: {
+                        facingMode: { ideal: 'environment' },
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                    },
                     audio: false
-                });
+                };
+
+                try {
+                    mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+                } catch (e) {
+                    mediaStream = await navigator.mediaDevices.getUserMedia({
+                        video: { facingMode: { ideal: 'environment' } },
+                        audio: false
+                    });
+                }
+
                 videoEl.srcObject = mediaStream;
                 videoEl.setAttribute('playsinline', 'true');
+                videoEl.setAttribute('autoplay', 'true');
+                videoEl.muted = true;
                 await videoEl.play();
 
                 if ('BarcodeDetector' in window) {
@@ -2140,8 +2159,34 @@
                         scanLoopId = requestAnimationFrame(tick);
                     };
                     scanLoopId = requestAnimationFrame(tick);
+                } else if (window.ZXing && window.ZXing.BrowserMultiFormatReader) {
+                    const hints = new Map();
+                    if (window.ZXing.DecodeHintType && window.ZXing.BarcodeFormat) {
+                        hints.set(window.ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+                            window.ZXing.BarcodeFormat.EAN_13,
+                            window.ZXing.BarcodeFormat.EAN_8,
+                            window.ZXing.BarcodeFormat.UPC_A,
+                            window.ZXing.BarcodeFormat.UPC_E,
+                            window.ZXing.BarcodeFormat.CODE_128,
+                            window.ZXing.BarcodeFormat.CODE_39,
+                            window.ZXing.BarcodeFormat.ITF,
+                            window.ZXing.BarcodeFormat.CODABAR,
+                            window.ZXing.BarcodeFormat.QR_CODE
+                        ]);
+                        hints.set(window.ZXing.DecodeHintType.TRY_HARDER, true);
+                    }
+                    zxingReader = new window.ZXing.BrowserMultiFormatReader(hints, 180);
+                    statusEl.textContent = '鏡頭已啟動（iOS 掃碼模式），請將條碼對準掃描框...';
+
+                    zxingReader.decodeFromStream(mediaStream, videoEl, (result, err) => {
+                        if (scanHandled || !mediaStream) return;
+                        if (result && result.getText) {
+                            const txt = result.getText();
+                            if (txt) onBarcodeDetected(txt);
+                        }
+                    });
                 } else {
-                    statusEl.textContent = '鏡頭已開啟（此瀏覽器未支援自動條碼辨識），請使用下方輸入框掃碼或搜尋。';
+                    statusEl.textContent = '鏡頭已開啟（解碼模組載入失敗，請檢查網絡連線），或使用下方輸入框掃碼。';
                 }
             } catch (camErr) {
                 const errName = camErr && camErr.name ? camErr.name : '';
@@ -2161,6 +2206,10 @@
             if (scanLoopId) {
                 cancelAnimationFrame(scanLoopId);
                 scanLoopId = null;
+            }
+            if (zxingReader) {
+                try { zxingReader.reset(); } catch (e) { /* ignore */ }
+                zxingReader = null;
             }
             if (mediaStream) {
                 mediaStream.getTracks().forEach(t => t.stop());
