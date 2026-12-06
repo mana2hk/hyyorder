@@ -2089,7 +2089,7 @@
 
         function onBarcodeDetected(rawValue) {
             if (scanHandled) return;
-            const code = String(rawValue || '').trim();
+            const code = String(rawValue || '').trim().replace(/[\r\n\s]+/g, '');
             if (!code) return;
             scanHandled = true;
             closeScannerModal();
@@ -2112,12 +2112,14 @@
             }
 
             try {
-                statusEl.textContent = '正在請求鏡頭權限...';
+                statusEl.textContent = '正在啟動後置高清鏡頭並自動對焦...';
+                // iPhone 專屬高清 + 連續對焦參數
                 const constraints = {
                     video: {
                         facingMode: { ideal: 'environment' },
-                        width: { ideal: 1280 },
-                        height: { ideal: 720 }
+                        width: { ideal: 1920 },
+                        height: { ideal: 1080 },
+                        focusMode: { ideal: 'continuous' }
                     },
                     audio: false
                 };
@@ -2137,20 +2139,52 @@
                 videoEl.muted = true;
                 await videoEl.play();
 
+                // 連續 2 次讀到相同完整條碼才確認，防止 iPhone 對焦殘影誤判
+                let lastCandidate = '';
+                let matchCount = 0;
+                const REQUIRED_MATCHES = 2;
+
+                const verifyAndConfirm = (rawText, formatLabel = '') => {
+                    const cleanText = String(rawText || '').trim().replace(/[\r\n\s]+/g, '');
+                    if (!cleanText) return;
+
+                    // 攔截少於 6 位的碎片短碼（對焦過程雜訊）
+                    if (cleanText.length < 6) {
+                        statusEl.textContent = `偵測到短碎片 [${cleanText}]，請保持 15-25cm 距離對準完整條碼...`;
+                        return;
+                    }
+
+                    if (cleanText === lastCandidate) {
+                        matchCount += 1;
+                    } else {
+                        lastCandidate = cleanText;
+                        matchCount = 1;
+                        statusEl.textContent = `讀取到 [${cleanText}]${formatLabel ? ' (' + formatLabel + ')' : ''}，確認中 (${matchCount}/${REQUIRED_MATCHES})...`;
+                    }
+
+                    if (matchCount >= REQUIRED_MATCHES) {
+                        onBarcodeDetected(cleanText);
+                    }
+                };
+
                 if ('BarcodeDetector' in window) {
                     const detector = new window.BarcodeDetector({
-                        formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf', 'codabar', 'qr_code']
+                        formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39']
                     });
-                    statusEl.textContent = '鏡頭已啟動，請將條碼對準掃描框...';
+                    statusEl.textContent = '鏡頭已啟動，請保持約 15-25cm 距離對準條碼...';
 
-                    const tick = async () => {
+                    let lastDetectTime = 0;
+                    const DETECT_INTERVAL_MS = 180;
+
+                    const tick = async (now = 0) => {
                         if (scanHandled || !mediaStream) return;
-                        if (videoEl.readyState >= 2) {
+                        if (videoEl.readyState >= 2 && (now - lastDetectTime) >= DETECT_INTERVAL_MS) {
+                            lastDetectTime = now;
                             try {
                                 const codes = await detector.detect(videoEl);
                                 if (codes && codes.length > 0 && codes[0].rawValue) {
-                                    onBarcodeDetected(codes[0].rawValue);
-                                    return;
+                                    verifyAndConfirm(codes[0].rawValue, codes[0].format || '');
+                                    if (scanHandled) return;
                                 }
                             } catch (err) {
                                 // ignore transient frame detection errors
@@ -2160,6 +2194,7 @@
                     };
                     scanLoopId = requestAnimationFrame(tick);
                 } else if (window.ZXing && window.ZXing.BrowserMultiFormatReader) {
+                    // iOS Safari 預設走 ZXing 後備解碼引擎（支援直拎 + 橫拎雙向自動旋轉解碼）
                     const hints = new Map();
                     if (window.ZXing.DecodeHintType && window.ZXing.BarcodeFormat) {
                         hints.set(window.ZXing.DecodeHintType.POSSIBLE_FORMATS, [
@@ -2168,23 +2203,83 @@
                             window.ZXing.BarcodeFormat.UPC_A,
                             window.ZXing.BarcodeFormat.UPC_E,
                             window.ZXing.BarcodeFormat.CODE_128,
-                            window.ZXing.BarcodeFormat.CODE_39,
-                            window.ZXing.BarcodeFormat.ITF,
-                            window.ZXing.BarcodeFormat.CODABAR,
-                            window.ZXing.BarcodeFormat.QR_CODE
+                            window.ZXing.BarcodeFormat.CODE_39
                         ]);
                         hints.set(window.ZXing.DecodeHintType.TRY_HARDER, true);
                     }
-                    zxingReader = new window.ZXing.BrowserMultiFormatReader(hints, 180);
-                    statusEl.textContent = '鏡頭已啟動（iOS 掃碼模式），請將條碼對準掃描框...';
 
-                    zxingReader.decodeFromStream(mediaStream, videoEl, (result, err) => {
-                        if (scanHandled || !mediaStream) return;
-                        if (result && result.getText) {
-                            const txt = result.getText();
-                            if (txt) onBarcodeDetected(txt);
+                    const codeReader = new window.ZXing.MultiFormatReader();
+                    codeReader.setHints(hints);
+                    zxingReader = codeReader;
+
+                    const canvas = document.createElement('canvas');
+                    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                    const rotCanvas = document.createElement('canvas');
+                    const rotCtx = rotCanvas.getContext('2d', { willReadFrequently: true });
+
+                    statusEl.textContent = '鏡頭已啟動（支援直拎／橫拎掃碼），請保持 15-25cm 對準條碼...';
+
+                    let lastScanTime = 0;
+                    const SCAN_INTERVAL_MS = 200;
+
+                    const tryDecodeCanvas = (targetCanvas) => {
+                        try {
+                            const luminanceSource = new window.ZXing.HTMLCanvasElementLuminanceSource(targetCanvas);
+                            const binaryBitmap = new window.ZXing.BinaryBitmap(new window.ZXing.HybridBinarizer(luminanceSource));
+                            const result = codeReader.decode(binaryBitmap);
+                            return result && typeof result.getText === 'function' ? result.getText() : null;
+                        } catch (e) {
+                            return null;
                         }
-                    });
+                    };
+
+                    const scanFrame = (now = 0) => {
+                        if (scanHandled || !mediaStream) return;
+
+                        if (videoEl.readyState >= 2 && videoEl.videoWidth > 0 && (now - lastScanTime) >= SCAN_INTERVAL_MS) {
+                            lastScanTime = now;
+
+                            // 擷取畫面中央 82% × 82% 正方形區域，無論直拎或橫拎都完整包住條碼
+                            const vw = videoEl.videoWidth;
+                            const vh = videoEl.videoHeight;
+                            const cropW = Math.floor(vw * 0.82);
+                            const cropH = Math.floor(vh * 0.82);
+                            const sx = Math.floor((vw - cropW) / 2);
+                            const sy = Math.floor((vh - cropH) / 2);
+
+                            const scale = Math.min(1, 1080 / Math.max(cropW, cropH));
+                            const targetW = Math.max(1, Math.round(cropW * scale));
+                            const targetH = Math.max(1, Math.round(cropH * scale));
+
+                            canvas.width = targetW;
+                            canvas.height = targetH;
+                            ctx.drawImage(videoEl, sx, sy, cropW, cropH, 0, 0, targetW, targetH);
+
+                            // 1. 先試原本方向（橫向條碼）
+                            let decodedText = tryDecodeCanvas(canvas);
+
+                            // 2. 掃唔到即自動順時針旋轉 90 度再解（直拎部機／打直條碼）
+                            if (!decodedText) {
+                                rotCanvas.width = targetH;
+                                rotCanvas.height = targetW;
+                                rotCtx.save();
+                                rotCtx.translate(targetH / 2, targetW / 2);
+                                rotCtx.rotate(Math.PI / 2);
+                                rotCtx.drawImage(canvas, -targetW / 2, -targetH / 2);
+                                rotCtx.restore();
+                                decodedText = tryDecodeCanvas(rotCanvas);
+                            }
+
+                            if (decodedText) {
+                                verifyAndConfirm(decodedText);
+                                if (scanHandled) return;
+                            }
+                        }
+
+                        scanLoopId = requestAnimationFrame(scanFrame);
+                    };
+
+                    scanLoopId = requestAnimationFrame(scanFrame);
                 } else {
                     statusEl.textContent = '鏡頭已開啟（解碼模組載入失敗，請檢查網絡連線），或使用下方輸入框掃碼。';
                 }
@@ -2240,10 +2335,16 @@
             }
 
             const lower = code.toLowerCase();
-            const matches = products.filter(p =>
-                (p.barcode && p.barcode.toLowerCase() === lower) ||
-                p.code.toLowerCase() === lower
-            );
+            const noLeadingZero = lower.replace(/^0+/, '');
+
+            // 自動兼容 12/13 位前導零差異（例如 051325115115 與 51325115115）
+            const matches = products.filter(p => {
+                const b = String(p.barcode || '').trim().toLowerCase();
+                const c = String(p.code || '').trim().toLowerCase();
+                const bNoZero = b.replace(/^0+/, '');
+                return (b && (b === lower || (noLeadingZero && bNoZero === noLeadingZero))) ||
+                       (c && c === lower);
+            });
 
             if (matches.length > 0) {
                 openQuickAddModal(matches, code);
